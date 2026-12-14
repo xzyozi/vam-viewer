@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{info, warn};
 use zip::ZipArchive;
 
@@ -71,6 +72,8 @@ pub struct VamViewerApp {
 
 impl VamViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_japanese_fonts(&cc.egui_ctx);
+
         let base_mesh = MeshData::sample_head_proxy();
         let deformed_mesh = base_mesh.clone();
         let morphs = build_demo_morphs(&base_mesh.vertices);
@@ -569,7 +572,7 @@ impl eframe::App for VamViewerApp {
                                             .and_then(|s| s.to_str())
                                             .unwrap_or(vab);
                                         if ui
-                                            .button(format!("📦 {short}"))
+                                            .button(format!("[VAB] {short}"))
                                             .on_hover_text(vab)
                                             .clicked()
                                         {
@@ -595,7 +598,7 @@ impl eframe::App for VamViewerApp {
                                         archive.scene_entries.len()
                                     ));
                                     for sc in &archive.scene_entries {
-                                        if ui.button(format!("🎬 {sc}")).clicked() {
+                                        if ui.button(format!("[Scene] {sc}")).clicked() {
                                             self.load_preset_or_scene(sc, false);
                                         }
                                     }
@@ -649,7 +652,7 @@ impl eframe::App for VamViewerApp {
                                                 .and_then(|s| s.to_str())
                                                 .unwrap_or(vab);
                                             if ui
-                                                .button(format!("✨ {short}"))
+                                                .button(format!("[VAB] {short}"))
                                                 .on_hover_text(*vab)
                                                 .clicked()
                                             {
@@ -680,7 +683,7 @@ impl eframe::App for VamViewerApp {
                                         .cloned()
                                         .collect();
                                     for sc in &scenes {
-                                        if ui.button(format!("🎬 {sc}")).clicked() {
+                                        if ui.button(format!("[Scene] {sc}")).clicked() {
                                             self.load_preset_or_scene(sc, true);
                                         }
                                     }
@@ -694,7 +697,7 @@ impl eframe::App for VamViewerApp {
                                                 .and_then(|s| s.to_str())
                                                 .unwrap_or(vp);
                                             if ui
-                                                .button(format!("📄 {short}"))
+                                                .button(format!("[Preset] {short}"))
                                                 .on_hover_text(*vp)
                                                 .clicked()
                                             {
@@ -989,5 +992,107 @@ impl eframe::App for VamViewerApp {
                 });
             }
         });
+    }
+}
+
+/// OS のシステムフォントから日本語フォントを検出し、`egui` のフォールバックフォントへ組み込む。
+fn build_japanese_font_definitions() -> Option<(PathBuf, egui::FontDefinitions)> {
+    let mut dirs = Vec::new();
+    if let Ok(windir) = std::env::var("WINDIR") {
+        dirs.push(PathBuf::from(windir).join("Fonts"));
+    }
+    dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    // Linux/macOS 環境でも動作を試みる場合の標準パス
+    dirs.push(PathBuf::from("/usr/share/fonts"));
+    dirs.push(PathBuf::from("/System/Library/Fonts"));
+
+    let candidates = [
+        "YuGothM.ttc",
+        "YuGothR.ttc",
+        "meiryo.ttc",
+        "BIZ-UDGothicR.ttc",
+        "msgothic.ttc",
+        "NotoSansJP-VF.ttf",
+        "Hiragino Sans GB.ttc",
+    ];
+
+    for dir in &dirs {
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file()
+                && let Ok(bytes) = std::fs::read(&candidate)
+            {
+                let mut fonts = egui::FontDefinitions::default();
+                let font_key = "jp_system_font".to_owned();
+                fonts.font_data.insert(
+                    font_key.clone(),
+                    Arc::new(egui::FontData::from_owned(bytes)),
+                );
+
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .push(font_key.clone());
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push(font_key);
+
+                return Some((candidate, fonts));
+            }
+        }
+    }
+    None
+}
+
+fn configure_japanese_fonts(ctx: &egui::Context) {
+    match build_japanese_font_definitions() {
+        Some((path, fonts)) => {
+            ctx.set_fonts(fonts);
+            info!("日本語フォントを読み込みました: {}", path.display());
+        }
+        None => {
+            warn!("日本語システムフォントが見つからなかったため既定フォントを使用します");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_japanese_font_is_discovered_and_registered() {
+        if cfg!(windows) {
+            let (path, fonts) = build_japanese_font_definitions()
+                .expect("Windows 環境では日本語システムフォントが検出される必要があります");
+            assert!(path.exists());
+            assert!(fonts.font_data.contains_key("jp_system_font"));
+            let prop = fonts.families.get(&egui::FontFamily::Proportional).unwrap();
+            assert!(prop.iter().any(|k| k == "jp_system_font"));
+
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            let mut kanji_w = 0.0;
+            let mut missing_w = 0.0;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let fid = egui::FontId::proportional(16.0);
+                kanji_w = ui.fonts_mut(|f| f.glyph_width(&fid, '漢'));
+                // 存在しない私用領域文字はフォールバックの豆腐幅になるため、漢字幅と区別できる
+                missing_w = ui.fonts_mut(|f| f.glyph_width(&fid, '\u{FFFF}'));
+            });
+            assert!(kanji_w > 0.0);
+            assert!((kanji_w - missing_w).abs() > 0.1);
+        }
     }
 }
