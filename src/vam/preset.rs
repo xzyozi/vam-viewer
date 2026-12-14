@@ -36,6 +36,59 @@ pub struct ParsedPreset {
     pub hair: Vec<PresetWearableRef>,
 }
 
+/// シーン JSON（`Saves/scene/*.json`）に含まれる `Person` Atom 単位の解析結果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenePerson {
+    pub atom_id: String,
+    pub preset: ParsedPreset,
+}
+
+/// VaM シーン JSON の解析結果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedScene {
+    pub total_atoms: usize,
+    pub persons: Vec<ScenePerson>,
+}
+
+/// VaM シーン JSON（`Saves/scene/*.json`）を解析し、登場する全 `Person` Atom の構成を抽出する。
+pub fn parse_scene_json(json_str: &str) -> Result<ParsedScene> {
+    let root: Value = match serde_json::from_str(json_str) {
+        Ok(v) => v,
+        Err(_) => {
+            let sanitized = sanitize_relaxed_json(json_str);
+            serde_json::from_str(&sanitized)?
+        }
+    };
+
+    let mut scene = ParsedScene::default();
+    let Some(atoms) = root.get("atoms").and_then(Value::as_array) else {
+        return Ok(scene);
+    };
+    scene.total_atoms = atoms.len();
+
+    for atom in atoms {
+        let atom_type = atom.get("type").and_then(Value::as_str).unwrap_or_default();
+        if atom_type != "Person" {
+            continue;
+        }
+        let atom_id = atom
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("Person")
+            .to_string();
+        let mut preset = ParsedPreset::default();
+        if let Some(storables) = atom.get("storables").and_then(Value::as_array) {
+            for storable in storables {
+                extract_geometry_fields(storable, &mut preset);
+                extract_textures_from_storable(storable, &mut preset.textures);
+            }
+        }
+        scene.persons.push(ScenePerson { atom_id, preset });
+    }
+
+    Ok(scene)
+}
+
 /// VaM プリセット JSON（`.vap` / `.vaj` / `.vam`）を解析し、キャラクター・モーフ・衣装・髪・テクスチャパスを抽出する。
 /// 手編集されたファイルで SimpleJSON 由来の末尾カンマや `}` `{` 間のカンマ欠損がある場合はフォールバック整形して再試行する。
 pub fn parse_preset_json(json_str: &str) -> Result<ParsedPreset> {
@@ -290,5 +343,30 @@ mod tests {
         let result = parse_preset_json(relaxed).unwrap();
         assert_eq!(result.morphs.len(), 1);
         assert_eq!(result.textures.len(), 1);
+    }
+
+    #[test]
+    fn parses_scene_json_persons() {
+        let scene_json = r#"{
+            "atoms": [
+                { "id": "WindowCamera", "type": "WindowCamera", "storables": [] },
+                {
+                    "id": "gyaru",
+                    "type": "Person",
+                    "storables": [
+                        {
+                            "id": "geometry",
+                            "character": "Female 1",
+                            "morphs": [{ "uid": "Smile", "value": "0.8" }]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let scene = parse_scene_json(scene_json).unwrap();
+        assert_eq!(scene.total_atoms, 2);
+        assert_eq!(scene.persons.len(), 1);
+        assert_eq!(scene.persons[0].atom_id, "gyaru");
+        assert_eq!(scene.persons[0].preset.morphs.len(), 1);
     }
 }

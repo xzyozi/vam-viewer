@@ -129,27 +129,26 @@ fn read_poly_list(
     Ok(polys)
 }
 
-/// `.vab`（VaM独自バイナリメッシュ）をパースする。
-/// 現在は `DAZMesh` 1.0 形式のジオメトリ（頂点・UV・ポリゴン）に対応し、法線を自動計算する。
+/// `.vab`（VaM独自バイナリメッシュ / 髪型）をパースして `MeshData` へ変換する。
+/// - `DAZMesh` 1.0: 頂点・UV・ポリゴンを抽出し法線を自動計算する。
+/// - `RuntimeHairGeometryCreator` 1.0 / 1.1: ガイドストランド点列をリボン帯メッシュへ変換する。
 pub fn parse_vab(bytes: &[u8], fallback_name: &str) -> Result<MeshData> {
     let (header, body_offset) = inspect_vab_header(bytes)?;
     match &header.kind {
-        VabStoreKind::DazMesh { .. } => {}
-        VabStoreKind::RuntimeHairGeometryCreator { version } => {
-            return Err(ViewerError::InvalidFormat(format!(
-                "髪ストランド形式 (RuntimeHairGeometryCreator v{version}) は Phase 3 拡張対象です: {fallback_name}"
-            )));
+        VabStoreKind::DazMesh { .. } => parse_dazmesh_body(bytes, body_offset, fallback_name),
+        VabStoreKind::RuntimeHairGeometryCreator { .. } => {
+            parse_hair_body(bytes, body_offset, fallback_name)
         }
         VabStoreKind::Other {
             store_type,
             version,
-        } => {
-            return Err(ViewerError::InvalidFormat(format!(
-                "未対応の .vab ストア種別 ({store_type} v{version}): {fallback_name}"
-            )));
-        }
+        } => Err(ViewerError::InvalidFormat(format!(
+            "未対応の .vab ストア種別 ({store_type} v{version}): {fallback_name}"
+        ))),
     }
+}
 
+fn parse_dazmesh_body(bytes: &[u8], body_offset: usize, fallback_name: &str) -> Result<MeshData> {
     let mut cursor = Cursor::new(bytes);
     cursor.set_position(body_offset as u64);
 
@@ -175,8 +174,6 @@ pub fn parse_vab(bytes: &[u8], fallback_name: &str) -> Result<MeshData> {
     let num_polys = cursor.read_u32::<LittleEndian>()? as usize;
     let base_polys = read_poly_list(&mut cursor, num_polys, positions.len())?;
 
-    // UVポリゴンは basePolygons と同数（位置配列と同じ構造だが UV 頂点を指す）
-    // UV頂点数は UVポリゴン群の後ろにあるため、まず先に位置検証なしで仮読みする
     let uv_poly_start = cursor.position();
     for _ in 0..num_polys {
         let _mat_idx = cursor.read_i32::<LittleEndian>()?;
@@ -199,11 +196,9 @@ pub fn parse_vab(bytes: &[u8], fallback_name: &str) -> Result<MeshData> {
         uvs.push([u, v]);
     }
 
-    // UVポリゴンをインデックス境界付きで再読み取り
     cursor.set_position(uv_poly_start);
     let uv_polys = read_poly_list(&mut cursor, num_polys, uvs.len().max(1))?;
 
-    // (pos_idx, uv_idx) のペアで頂点を展開し、四角形は2三角形に分割
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut vertex_map: HashMap<(u32, u32), u32> = HashMap::new();
@@ -268,6 +263,120 @@ pub fn parse_vab(bytes: &[u8], fallback_name: &str) -> Result<MeshData> {
     })
 }
 
+fn parse_hair_body(bytes: &[u8], body_offset: usize, fallback_name: &str) -> Result<MeshData> {
+    let mut cursor = Cursor::new(bytes);
+    cursor.set_position(body_offset as u64);
+
+    let scalp_name = read_7bit_string(&mut cursor)?;
+    let _seg_count = cursor.read_u32::<LittleEndian>()?;
+    let _seg_len = cursor.read_f32::<LittleEndian>()?;
+    let _flag = cursor.read_u8()?;
+    let mask_count = cursor.read_u32::<LittleEndian>()? as usize;
+
+    let after_mask = (cursor.position() as usize)
+        .checked_add(mask_count)
+        .ok_or_else(|| {
+            ViewerError::InvalidFormat(".vab(Hair) マスク長オーバーフロー".to_string())
+        })?;
+    if after_mask > bytes.len() {
+        return Err(ViewerError::BinaryBounds {
+            context: ".vab(Hair) スカルプマスク".to_string(),
+            required: after_mask,
+            actual: bytes.len(),
+        });
+    }
+    cursor.set_position(after_mask as u64);
+
+    let table_count = cursor.read_u32::<LittleEndian>()? as usize;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let half_w = 0.0025_f32;
+
+    for _ in 0..table_count {
+        let _scalp_idx = cursor.read_u32::<LittleEndian>()?;
+        let point_count = cursor.read_u32::<LittleEndian>()? as usize;
+        if point_count == 0 {
+            continue;
+        }
+
+        let needed = (cursor.position() as usize)
+            .checked_add(point_count.saturating_mul(12))
+            .ok_or_else(|| {
+                ViewerError::InvalidFormat(".vab(Hair) ストランド長オーバーフロー".to_string())
+            })?;
+        if needed > bytes.len() {
+            return Err(ViewerError::BinaryBounds {
+                context: ".vab(Hair) ストランド頂点".to_string(),
+                required: needed,
+                actual: bytes.len(),
+            });
+        }
+
+        let mut strand_pts = Vec::with_capacity(point_count);
+        for _ in 0..point_count {
+            let x = cursor.read_f32::<LittleEndian>()?;
+            let y = cursor.read_f32::<LittleEndian>()?;
+            let z = cursor.read_f32::<LittleEndian>()?;
+            let p = Vec3::new(x, y, z);
+            // パディング用のゼロ点や無効点を除外する
+            if p.is_finite() && p.length_squared() > 1e-5 {
+                strand_pts.push(p);
+            }
+        }
+
+        if strand_pts.len() < 2 {
+            continue;
+        }
+
+        let base_vert = vertices.len() as u32;
+        let len = strand_pts.len();
+        for (i, &p) in strand_pts.iter().enumerate() {
+            let tangent = if i + 1 < len {
+                (strand_pts[i + 1] - p).normalize_or(Vec3::Y)
+            } else {
+                (p - strand_pts[i - 1]).normalize_or(Vec3::Y)
+            };
+            let mut side = tangent.cross(Vec3::Z);
+            if side.length_squared() < 1e-6 {
+                side = tangent.cross(Vec3::X);
+            }
+            let side = side.normalize_or(Vec3::X);
+            let normal = tangent.cross(side).normalize_or(Vec3::Y).to_array();
+            let v_coord = i as f32 / (len - 1) as f32;
+
+            vertices.push(Vertex {
+                position: (p - side * half_w).to_array(),
+                normal,
+                uv: [0.0, v_coord],
+            });
+            vertices.push(Vertex {
+                position: (p + side * half_w).to_array(),
+                normal,
+                uv: [1.0, v_coord],
+            });
+        }
+
+        for i in 0..(len as u32 - 1) {
+            let a = base_vert + i * 2;
+            let b = a + 1;
+            let c = a + 2;
+            let d = a + 3;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+
+    let name = if scalp_name.is_empty() {
+        fallback_name.to_string()
+    } else {
+        format!("{fallback_name} ({scalp_name})")
+    };
+    Ok(MeshData {
+        name,
+        vertices,
+        indices,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +413,6 @@ mod tests {
         ] {
             write_7bit_str(&mut raw, s);
         }
-        // 4 vertices
         raw.write_u32::<LittleEndian>(4).unwrap();
         for p in [
             [0.0f32, 0.0, 0.0],
@@ -316,19 +424,15 @@ mod tests {
                 raw.write_f32::<LittleEndian>(c).unwrap();
             }
         }
-        // 1 material
         raw.write_u32::<LittleEndian>(1).unwrap();
         write_7bit_str(&mut raw, "mat0");
-        // 1 quad polygon
         raw.write_u32::<LittleEndian>(1).unwrap();
         for val in [0i32, 4, 0, 1, 2, 3] {
             raw.write_i32::<LittleEndian>(val).unwrap();
         }
-        // uv polygon
         for val in [0i32, 4, 0, 1, 2, 3] {
             raw.write_i32::<LittleEndian>(val).unwrap();
         }
-        // 4 UVs
         raw.write_u32::<LittleEndian>(4).unwrap();
         for uv in [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
             for c in uv {
@@ -339,17 +443,35 @@ mod tests {
         let mesh = parse_vab(&raw, "fallback").unwrap();
         assert_eq!(mesh.name, "test_mesh");
         assert_eq!(mesh.vertices.len(), 4);
-        assert_eq!(mesh.indices.len(), 6); // 1 quad -> 2 tris
+        assert_eq!(mesh.indices.len(), 6);
     }
 
     #[test]
-    fn inspect_hair_vab_identifies_hair_creator() {
+    fn parse_hair_vab_builds_strand_ribbons() {
         let mut raw = Vec::new();
         write_7bit_str(&mut raw, "DynamicStore");
         write_7bit_str(&mut raw, "1.0");
         raw.push(0x01);
         write_7bit_str(&mut raw, "RuntimeHairGeometryCreator");
         write_7bit_str(&mut raw, "1.1");
+        write_7bit_str(&mut raw, "TestScalp");
+        raw.write_u32::<LittleEndian>(3).unwrap();
+        raw.write_f32::<LittleEndian>(0.02).unwrap();
+        raw.push(0x00);
+        raw.write_u32::<LittleEndian>(2).unwrap();
+        raw.extend_from_slice(&[1, 0]);
+        raw.write_u32::<LittleEndian>(2).unwrap();
+        // strand 0: 3 points
+        raw.write_u32::<LittleEndian>(0).unwrap();
+        raw.write_u32::<LittleEndian>(3).unwrap();
+        for p in [[0.0f32, 1.7, 0.1], [0.0, 1.65, 0.12], [0.0, 1.6, 0.12]] {
+            for c in p {
+                raw.write_f32::<LittleEndian>(c).unwrap();
+            }
+        }
+        // strand 1: empty
+        raw.write_u32::<LittleEndian>(1).unwrap();
+        raw.write_u32::<LittleEndian>(0).unwrap();
 
         let (hdr, _) = inspect_vab_header(&raw).unwrap();
         assert_eq!(
@@ -358,5 +480,10 @@ mod tests {
                 version: "1.1".to_string()
             }
         );
+
+        let mesh = parse_vab(&raw, "bangs").unwrap();
+        assert!(mesh.name.contains("TestScalp"));
+        assert_eq!(mesh.vertices.len(), 6); // 3 points * 2 ribbon vertices
+        assert_eq!(mesh.indices.len(), 12); // 2 segments * 2 tris * 3
     }
 }

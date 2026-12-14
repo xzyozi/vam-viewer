@@ -1,5 +1,7 @@
 use glam::{Mat4, Vec3};
 
+use crate::cache::MeshData;
+
 /// 3D ビューポート用のオービットカメラ。
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -72,6 +74,28 @@ impl OrbitCamera {
     pub fn zoom(&mut self, scroll_delta: f32) {
         let factor = (1.0 - scroll_delta * 0.0015).clamp(0.5, 1.8);
         self.distance = (self.distance * factor).clamp(0.4, 25.0);
+    }
+
+    /// メッシュのバウンディングボックス中心・サイズに合わせてカメラを自動フォーカスする。
+    pub fn focus_on_mesh(&mut self, mesh: &MeshData) {
+        if mesh.vertices.is_empty() {
+            return;
+        }
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for v in &mesh.vertices {
+            let p = Vec3::from_array(v.position);
+            if p.is_finite() {
+                min = min.min(p);
+                max = max.max(p);
+            }
+        }
+        if !min.is_finite() || !max.is_finite() {
+            return;
+        }
+        self.target = (min + max) * 0.5;
+        let radius = ((max - min) * 0.5).length().max(0.05);
+        self.distance = (radius * 2.6).clamp(0.15, 25.0);
     }
 }
 

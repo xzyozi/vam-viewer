@@ -6,7 +6,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 use vam_viewer::vam::morph::{parse_vmb, parse_vmi};
-use vam_viewer::vam::preset::parse_preset_json;
+use vam_viewer::vam::preset::{parse_preset_json, parse_scene_json};
 use vam_viewer::vam::vab::{VabStoreKind, inspect_vab_header, parse_vab};
 use vam_viewer::vam::var::VarMeta;
 
@@ -18,8 +18,10 @@ struct ParseStats {
     vmb_err: usize,
     preset_ok: usize,
     preset_err: usize,
+    scene_ok: usize,
+    scene_persons: usize,
     vab_dazmesh_ok: usize,
-    vab_hair: usize,
+    vab_hair_ok: usize,
     vab_err: usize,
     sample_errors: Vec<String>,
 }
@@ -66,6 +68,14 @@ impl ParseStats {
                     self.record_error(format!("PRESET {name}: {e}"));
                 }
             },
+            "json" if name.to_ascii_lowercase().contains("saves/scene/") => {
+                if let Ok(s) = std::str::from_utf8(bytes)
+                    && let Ok(scene) = parse_scene_json(s)
+                {
+                    self.scene_ok += 1;
+                    self.scene_persons += scene.persons.len();
+                }
+            }
             "vab" => match inspect_vab_header(bytes) {
                 Ok((hdr, _)) => match hdr.kind {
                     VabStoreKind::DazMesh { .. } => match parse_vab(bytes, name) {
@@ -76,7 +86,13 @@ impl ParseStats {
                         }
                     },
                     VabStoreKind::RuntimeHairGeometryCreator { .. } => {
-                        self.vab_hair += 1;
+                        match parse_vab(bytes, name) {
+                            Ok(_) => self.vab_hair_ok += 1,
+                            Err(e) => {
+                                self.vab_err += 1;
+                                self.record_error(format!("VAB(Hair) {name}: {e}"));
+                            }
+                        }
                     }
                     VabStoreKind::Other {
                         store_type,
@@ -152,7 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 } else if matches!(
                     iext.as_str(),
-                    ".vmi" | ".vmb" | ".vap" | ".vaj" | ".vam" | ".vab"
+                    ".vmi" | ".vmb" | ".vap" | ".vaj" | ".vam" | ".vab" | ".json"
                 ) {
                     let mut buf = Vec::with_capacity(ientry.size() as usize);
                     ientry.read_to_end(&mut buf)?;
@@ -177,15 +193,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     eprintln!(".var 内エントリ種別: {inner_exts:?}");
     eprintln!(
-        "パーサ検証結果:\n  .vmi: ok={}, err={}\n  .vmb: ok={}, err={}\n  .vap/.vaj/.vam: ok={}, err={}\n  .vab: dazmesh_ok={}, hair={}, err={}",
+        "パーサ検証結果:\n  .vmi: ok={}, err={}\n  .vmb: ok={}, err={}\n  .vap/.vaj/.vam: ok={}, err={}\n  scene .json: ok={} (persons={})\n  .vab: dazmesh_ok={}, hair_ok={}, err={}",
         stats.vmi_ok,
         stats.vmi_err,
         stats.vmb_ok,
         stats.vmb_err,
         stats.preset_ok,
         stats.preset_err,
+        stats.scene_ok,
+        stats.scene_persons,
         stats.vab_dazmesh_ok,
-        stats.vab_hair,
+        stats.vab_hair_ok,
         stats.vab_err
     );
     if !stats.sample_errors.is_empty() {
