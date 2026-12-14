@@ -21,3 +21,8 @@ Thumbs.db
 # Agent / Local scratch
 .kiro/*
 tmp_script/*
+
+
+# Added by cargo
+
+/target
