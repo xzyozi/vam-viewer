@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -34,6 +34,32 @@ pub struct PackageRef {
     pub internal_path: String,
 }
 
+/// VaM 内で使用されるアセット参照（`SELF:/...`, `Creator.Pack.Ver:/...`, ローカル相対パス）を統一表現する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetRef {
+    SelfPackage { internal_path: String },
+    Package(PackageRef),
+    Local { path: String },
+}
+
+impl AssetRef {
+    /// 任意のアセット参照文字列をパースする。
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("SELF:/") {
+            return Self::SelfPackage {
+                internal_path: rest.trim_start_matches('/').to_string(),
+            };
+        }
+        if let Some(pkg_ref) = PackageRef::parse(trimmed) {
+            return Self::Package(pkg_ref);
+        }
+        Self::Local {
+            path: trimmed.trim_start_matches('/').to_string(),
+        }
+    }
+}
+
 impl PackageRef {
     /// `Creator.Package.Version:/internal/path` 形式の参照をパースする。
     pub fn parse(raw: &str) -> Option<Self> {
@@ -63,11 +89,15 @@ pub struct VarPackageIndex {
 }
 
 impl VarPackageIndex {
-    /// `.var` ファイルを開き、`meta.json` とエントリ一覧のみをオンメモリで読み込む。
+    /// ファイルシステム上の `.var` を開き、`meta.json` とエントリ一覧のみをオンメモリで読み込む。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
-        let reader = BufReader::new(file);
+        Self::open_reader(path, BufReader::new(file))
+    }
+
+    /// 任意の `Read + Seek` ストリーム（ZIP内にネストされた `.var` 等）から `.var` を解析する。
+    pub fn open_reader<R: Read + Seek>(path: PathBuf, reader: R) -> Result<Self> {
         let mut archive = ZipArchive::new(reader)?;
 
         let mut entries = Vec::with_capacity(archive.len());
@@ -97,9 +127,16 @@ impl VarPackageIndex {
 
     /// 指定された内包エントリをディスクに展開せずバイト列として直接読み込む。
     pub fn read_entry_bytes(&self, internal_path: &str) -> Result<Vec<u8>> {
-        let normalized = internal_path.replace('\\', "/");
         let file = File::open(&self.path)?;
-        let reader = BufReader::new(file);
+        Self::read_entry_from_reader(BufReader::new(file), internal_path)
+    }
+
+    /// 任意の `Read + Seek` ストリームから指定エントリのバイト列を直接読み込む。
+    pub fn read_entry_from_reader<R: Read + Seek>(
+        reader: R,
+        internal_path: &str,
+    ) -> Result<Vec<u8>> {
+        let normalized = internal_path.replace('\\', "/");
         let mut archive = ZipArchive::new(reader)?;
         let mut entry = archive
             .by_name(&normalized)
@@ -131,12 +168,25 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn parse_package_ref_works() {
+    fn parse_package_ref_and_asset_ref_works() {
         let parsed = PackageRef::parse("Creator.MyPack.latest:/Custom/Morphs/test.vmi").unwrap();
         assert_eq!(parsed.creator, "Creator");
         assert_eq!(parsed.package, "MyPack");
         assert_eq!(parsed.version, "latest");
         assert_eq!(parsed.internal_path, "Custom/Morphs/test.vmi");
+
+        assert_eq!(
+            AssetRef::parse("SELF:/Custom/Morphs/a.vmi"),
+            AssetRef::SelfPackage {
+                internal_path: "Custom/Morphs/a.vmi".to_string()
+            }
+        );
+        assert_eq!(
+            AssetRef::parse("Custom/Atom/Person/Morphs/b.vmi"),
+            AssetRef::Local {
+                path: "Custom/Atom/Person/Morphs/b.vmi".to_string()
+            }
+        );
     }
 
     #[test]

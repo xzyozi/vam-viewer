@@ -1,9 +1,96 @@
 use byteorder::{LittleEndian, ReadBytesExt};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
 use std::io::Cursor;
 
 use crate::cache::Vertex;
 use crate::error::{Result, ViewerError};
+
+/// VaM の JSON では数値や真偽値が文字列（例: `"0"`, `"25433"`, `"false"`）として出力されるため、
+/// 文字列・数値の両方を柔軟に受け付けるデシリアライザ群。
+fn de_f32_flexible<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct F32Visitor;
+    impl<'de> Visitor<'de> for F32Visitor {
+        type Value = f32;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a float or numeric string")
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<f32, E> {
+            Ok(v as f32)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<f32, E> {
+            Ok(v as f32)
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<f32, E> {
+            Ok(v as f32)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<f32, E> {
+            v.trim().parse::<f32>().map_err(de::Error::custom)
+        }
+    }
+    deserializer.deserialize_any(F32Visitor)
+}
+
+fn de_u32_flexible<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct U32Visitor;
+    impl<'de> Visitor<'de> for U32Visitor {
+        type Value = u32;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an unsigned integer or numeric string")
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<u32, E> {
+            u32::try_from(v).map_err(de::Error::custom)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<u32, E> {
+            u32::try_from(v).map_err(de::Error::custom)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<u32, E> {
+            v.trim().parse::<u32>().map_err(de::Error::custom)
+        }
+    }
+    deserializer.deserialize_any(U32Visitor)
+}
+
+fn de_bool_flexible<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoolVisitor;
+    impl<'de> Visitor<'de> for BoolVisitor {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a boolean or boolean string")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<bool, E> {
+            Ok(v)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<bool, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" | "" => Ok(false),
+                _ => Err(de::Error::custom(format!("invalid bool string: {v}"))),
+            }
+        }
+    }
+    deserializer.deserialize_any(BoolVisitor)
+}
+
+/// `.vmi` 内のボーン連動フォーミュラ定義。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VmiFormula {
+    pub target_type: String,
+    pub target: String,
+    #[serde(deserialize_with = "de_f32_flexible")]
+    pub multiplier: f32,
+}
 
 /// `.vmi`（JSONメタデータ）の定義。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -13,10 +100,15 @@ pub struct VmiMetadata {
     pub display_name: String,
     pub group: String,
     pub region: String,
+    #[serde(deserialize_with = "de_f32_flexible")]
     pub min: f32,
+    #[serde(deserialize_with = "de_f32_flexible")]
     pub max: f32,
+    #[serde(deserialize_with = "de_u32_flexible")]
     pub num_deltas: u32,
+    #[serde(deserialize_with = "de_bool_flexible")]
     pub is_pose_control: bool,
+    pub formulas: Vec<VmiFormula>,
 }
 
 /// 単一頂点に対するXYZ変位デルタ。
@@ -44,7 +136,6 @@ pub fn parse_vmi(json_str: &str) -> Result<VmiMetadata> {
 }
 
 /// `.vmb` バイナリ差分（`u32 count` + `[u32 vertex_index, f32 dx, f32 dy, f32 dz]` * count）をパースする。
-/// ※実際のVaM `.vmb` ヘッダ差異は Issue #1 の実データ確認で検証・補正予定。
 pub fn parse_vmb(bytes: &[u8]) -> Result<Vec<MorphDelta>> {
     if bytes.len() < 4 {
         return Err(ViewerError::BinaryBounds {
@@ -134,6 +225,7 @@ pub fn build_demo_morphs(base: &[Vertex]) -> Vec<(MorphAsset, f32)> {
                     max: 1.5,
                     num_deltas: inflate_deltas.len() as u32,
                     is_pose_control: false,
+                    formulas: Vec::new(),
                 },
                 deltas: inflate_deltas,
             },
@@ -150,6 +242,7 @@ pub fn build_demo_morphs(base: &[Vertex]) -> Vec<(MorphAsset, f32)> {
                     max: 1.5,
                     num_deltas: stretch_y_deltas.len() as u32,
                     is_pose_control: false,
+                    formulas: Vec::new(),
                 },
                 deltas: stretch_y_deltas,
             },
@@ -162,6 +255,31 @@ pub fn build_demo_morphs(base: &[Vertex]) -> Vec<(MorphAsset, f32)> {
 mod tests {
     use super::*;
     use byteorder::WriteBytesExt;
+
+    #[test]
+    fn parse_vmi_accepts_vam_string_encoded_fields() {
+        let raw = r#"{
+            "id": "PHMPupilsDialate",
+            "displayName": "Pupils Dialate",
+            "group": "Eyes",
+            "region": "Head",
+            "min": "-1",
+            "max": "1",
+            "numDeltas": "236",
+            "isPoseControl": "false",
+            "formulas": [
+                { "targetType": "RotationX", "target": "lEye", "multiplier": "0.5" }
+            ]
+        }"#;
+        let meta = parse_vmi(raw).unwrap();
+        assert_eq!(meta.id, "PHMPupilsDialate");
+        assert_eq!(meta.num_deltas, 236);
+        assert!((meta.min - (-1.0)).abs() < 1e-6);
+        assert!((meta.max - 1.0).abs() < 1e-6);
+        assert!(!meta.is_pose_control);
+        assert_eq!(meta.formulas.len(), 1);
+        assert!((meta.formulas[0].multiplier - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn parse_vmb_and_apply_morphs() {
