@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Environment variables / secrets
+.env
+.env.*
+*.env
+!.env.example
+!*.env.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+!/.vscode/settings.json
+!/.vscode/launch.json
+
+# Agent / Local scratch
+.kiro/*
+tmp_script/*
